@@ -1,0 +1,172 @@
+#!/bin/bash
+set -euo pipefail
+
+dnf install -y docker awscli-2 jq
+systemctl enable --now docker
+usermod -aG docker ec2-user
+mkdir -p /srv/careerpilot
+
+cat >/usr/local/sbin/careerpilot-deploy <<'DEPLOY_SCRIPT'
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+BACKEND_IMAGE="$${1:?backend image is required}"
+FRONTEND_IMAGE="$${2:?frontend image is required}"
+REGISTRY="$${BACKEND_IMAGE%%/*}"
+REGION="${aws_region}"
+
+aws ecr get-login-password --region "$REGION" |
+  docker login --username AWS --password-stdin "$REGISTRY"
+
+aws secretsmanager get-secret-value \
+  --region "$REGION" \
+  --secret-id "${db_secret_arn}" \
+  --query SecretString \
+  --output text > /run/careerpilot-db-secret.json
+aws secretsmanager get-secret-value \
+  --region "$REGION" \
+  --secret-id "${app_secret_arn}" \
+  --query SecretString \
+  --output text > /run/careerpilot-app-secret.json
+aws secretsmanager list-secret-version-ids \
+  --region "$REGION" \
+  --secret-id "${app_db_secret_arn}" \
+  > /run/careerpilot-db-app-versions.json
+
+if jq -e '.Versions[]? | select(.VersionStages | index("AWSCURRENT"))' \
+  /run/careerpilot-db-app-versions.json >/dev/null; then
+  aws secretsmanager get-secret-value \
+    --region "$REGION" \
+    --secret-id "${app_db_secret_arn}" \
+    --query SecretString \
+    --output text > /run/careerpilot-db-app-secret.json
+else
+  python3 - <<'PY'
+import json
+import secrets
+from pathlib import Path
+
+Path("/run/careerpilot-db-app-secret.json").write_text(
+    json.dumps(
+        {
+            "username": "careerpilot_app",
+            "password": secrets.token_urlsafe(48),
+        }
+    )
+)
+PY
+  aws secretsmanager put-secret-value \
+    --region "$REGION" \
+    --secret-id "${app_db_secret_arn}" \
+    --secret-string file:///run/careerpilot-db-app-secret.json >/dev/null
+fi
+
+chmod 600 /run/careerpilot-*.json
+trap 'rm -f /run/careerpilot-*.json /run/careerpilot-db-bootstrap.env' EXIT
+
+docker network inspect careerpilot >/dev/null 2>&1 ||
+  docker network create careerpilot
+
+python3 - "${database_host}" "${database_port}" "${database_name}" <<'PY'
+import json
+import os
+from pathlib import Path
+from urllib.parse import quote
+
+master = json.loads(Path("/run/careerpilot-db-secret.json").read_text())
+app = json.loads(Path("/run/careerpilot-app-secret.json").read_text())
+database_app = json.loads(Path("/run/careerpilot-db-app-secret.json").read_text())
+database_url = (
+    f"postgresql+asyncpg://{quote(database_app['username'], safe='')}:"
+    f"{quote(database_app['password'], safe='')}@{os.sys.argv[1]}:{os.sys.argv[2]}/"
+    f"{os.sys.argv[3]}"
+)
+values = {
+    "DATABASE_URL": database_url,
+    "JWT_SECRET_KEY": app["jwt_secret_key"],
+    "OPENAI_API_KEY": app.get("openai_api_key", ""),
+    "OPENAI_MODEL": app.get("openai_model", ""),
+    "RESUME_STORAGE_PATH": "/app/var/resumes",
+}
+Path("/srv/careerpilot/api.env").write_text(
+    "".join(f"{key}={value}\n" for key, value in values.items())
+)
+os.chmod("/srv/careerpilot/api.env", 0o600)
+
+bootstrap_values = {
+    "DB_HOST": os.sys.argv[1],
+    "DB_PORT": os.sys.argv[2],
+    "DB_NAME": os.sys.argv[3],
+    "DB_ADMIN_USER": master["username"],
+    "DB_ADMIN_PASSWORD": master["password"],
+    "DB_APP_PASSWORD": database_app["password"],
+}
+Path("/run/careerpilot-db-bootstrap.env").write_text(
+    "".join(f"{key}={value}\n" for key, value in bootstrap_values.items())
+)
+os.chmod("/run/careerpilot-db-bootstrap.env", 0o600)
+PY
+
+cat >/srv/careerpilot/bootstrap-db.py <<'PY'
+import asyncio
+import os
+
+import asyncpg
+
+
+async def main() -> None:
+    connection = await asyncpg.connect(
+        host=os.environ["DB_HOST"],
+        port=int(os.environ["DB_PORT"]),
+        database=os.environ["DB_NAME"],
+        user=os.environ["DB_ADMIN_USER"],
+        password=os.environ["DB_ADMIN_PASSWORD"],
+    )
+    try:
+        role_exists = await connection.fetchval(
+            "SELECT 1 FROM pg_roles WHERE rolname = $1",
+            "careerpilot_app",
+        )
+        if role_exists is None:
+            await connection.execute("CREATE ROLE careerpilot_app LOGIN")
+        escaped_password = os.environ["DB_APP_PASSWORD"].replace("'", "''")
+        await connection.execute(
+            "ALTER ROLE careerpilot_app WITH LOGIN PASSWORD "
+            f"'{escaped_password}'"
+        )
+        database_name = os.environ["DB_NAME"].replace('"', '""')
+        await connection.execute(
+            f'GRANT CONNECT ON DATABASE "{database_name}" TO careerpilot_app'
+        )
+        await connection.execute(
+            "GRANT USAGE, CREATE ON SCHEMA public TO careerpilot_app"
+        )
+    finally:
+        await connection.close()
+
+
+asyncio.run(main())
+PY
+chmod 644 /srv/careerpilot/bootstrap-db.py
+
+docker run --rm --network careerpilot \
+  --env-file /run/careerpilot-db-bootstrap.env \
+  --mount type=bind,src=/srv/careerpilot/bootstrap-db.py,dst=/tmp/bootstrap-db.py,readonly \
+  --entrypoint python "$BACKEND_IMAGE" /tmp/bootstrap-db.py
+rm -f /srv/careerpilot/bootstrap-db.py
+
+docker run --rm --network careerpilot --env-file /srv/careerpilot/api.env \
+  "$BACKEND_IMAGE" alembic upgrade head
+
+docker rm -f careerpilot-frontend careerpilot-api >/dev/null 2>&1 || true
+docker run --detach --restart unless-stopped --name careerpilot-api \
+  --network careerpilot --network-alias api \
+  --env-file /srv/careerpilot/api.env \
+  --mount source=careerpilot-resumes,target=/app/var/resumes \
+  "$BACKEND_IMAGE"
+docker run --detach --restart unless-stopped --name careerpilot-frontend \
+  --network careerpilot --publish 8080:8080 \
+  "$FRONTEND_IMAGE"
+DEPLOY_SCRIPT
+chmod 750 /usr/local/sbin/careerpilot-deploy

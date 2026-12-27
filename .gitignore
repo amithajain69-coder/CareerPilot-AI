@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+.venv/
+venv/
+
+# Frontend
+node_modules/
+frontend/dist/
+frontend/coverage/
+
+# Environment and local data
+.env
+.env.*
+!.env.example
+*.sqlite3
+/backend/var/
+
+# Terraform local state, caches, and variable values
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+
+# Editor and OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+
+*.db

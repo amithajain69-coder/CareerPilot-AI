@@ -1,0 +1,9 @@
+from typing import Protocol
+
+
+class ResumeStorage(Protocol):
+    async def save(self, storage_key: str, content: bytes) -> None: ...
+
+    async def read(self, storage_key: str) -> bytes: ...
+
+    async def delete(self, storage_key: str) -> None: ...
